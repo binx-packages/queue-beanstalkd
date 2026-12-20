@@ -55,7 +55,7 @@ Beanstalkd keeps jobs, not a table of jobs: it can't look one up by the queue's 
 
 **Works as on any store:** pushing (one job or many), delays and `at` times, priorities, time limits, retries with backoff (the attempt count, errors and meta carried along), jobs that fail for good, progress (`touch` gives a worker more time), `queue.counts` (from the tubes' own counters), `queue.clear`, and everything built on these: chains, workflows, schedules and the dashboard's counts.
 
-**Needs a coordinator** (`queue.with_coord`, for example on Redis or PostgreSQL): unique jobs, rate limits, batches and running on one server only, which need a shared place for locks and counters that Beanstalkd doesn't have.
+**Needs a coordinator** (`store.with_coord(...)`, borrowing a Redis or PostgreSQL store's `coord`): unique jobs, rate limits, batches and running on one server only, which need a shared place for locks and counters that Beanstalkd doesn't have.
 
 **Answers Unavailable:** `queue.find`, `queue.list`, and retrying, cancelling or deleting one job by id (`queue.retry`, `queue.cancel`, `queue.delete`). Dead jobs wait in the tube `<queue>.dead`, where `queue.counts` counts them and `queue.clear(s, name, "dead")` empties it; any Beanstalkd tool can look at them (beanstalkd-console, or the beanstalkd package's `peek_ready` and `kick`).
 
@@ -85,7 +85,7 @@ Finished jobs aren't kept (`prune` has nothing to do), and stuck jobs need no re
 | Retries | `tries`, `backoff` | `tries`, backoff, attempt count kept across retries |
 | Failed jobs | The `failed_jobs` table in your database | The tube `<queue>.dead`, with the last error |
 | A worker that crashes | The job comes back after `retry_after` | The same, and counted as a try |
-| Unique jobs, rate limits, batches | Need the cache and the database | Need a coordinator (`queue.with_coord`) |
+| Unique jobs, rate limits, batches | Need the cache and the database | Need a coordinator (`store.with_coord(...)`) |
 | Looking up and listing jobs | No (Horizon is for Redis only) | No: `queue.counts` and the tubes' counters |
 | Workers woken on a push | No: they block on `reserve` | Yes in the same program; others poll |
 
