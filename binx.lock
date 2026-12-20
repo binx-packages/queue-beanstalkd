@@ -1,0 +1,20 @@
+{
+  "comment": "Written by binx: the exact version of every package. Commit it.",
+  "packages": {
+    "github.com/binx-packages/beanstalkd": {
+      "version": "main",
+      "commit": "a692b401bcde15a8c12fb11283d797895a421e7c",
+      "sha256": "0c8c3605d83f89e5a2e7307566bb4d5e05d9a624a49ecc2034fbaf9475eb4f7b"
+    },
+    "github.com/binx-packages/postgres": {
+      "version": "main",
+      "commit": "c8194025c02d114ffd4be1ad1c880419177f3fea",
+      "sha256": "241fc7d84c18a3b04e4f4cba5f180f246e300ed436a21ed23a90ac326c2df822"
+    },
+    "github.com/binx-packages/queue": {
+      "version": "main",
+      "commit": "804128d08ed90738597e809289a44f441b5b92c5",
+      "sha256": "9469438ffadc1954a3c5a64d40aae9eaddd486a9fb68d61d16968630f310cb6d"
+    }
+  }
+}

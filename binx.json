@@ -1,0 +1,8 @@
+{
+  "name": "queue_beanstalkd",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "beanstalkd": "github.com/binx-packages/beanstalkd@main",
+    "queue": "github.com/binx-packages/queue@main"
+  }
+}

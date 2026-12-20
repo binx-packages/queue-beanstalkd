@@ -1,0 +1,366 @@
+/*
+  The Beanstalkd store against a real server (./test.sh starts it): the
+  checks every broker store passes, workers of two stores sharing jobs, a
+  worker woken at once, counting and clearing, a job given again past its
+  tries, a body that isn't a job; and, from pretend servers, connections
+  that break. Each test has its own prefix, so they run at the same time.
+*/
+
+import beanstalkd
+import json
+import net
+import queue
+import queue_beanstalkd
+import time
+
+let URL = "beanstalk://127.0.0.1:51400"
+
+fn closed(s: queue.Store) {
+  let close = s.close
+  close()
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    Unavailable -> "Unavailable"
+    NotFound -> "NotFound"
+    _ -> "other: {e.message}"
+  }
+}
+
+// ================================================================ every broker's checks
+
+fn test_the_beanstalkd_store() -> ! {
+  let s = queue_beanstalkd.on_beanstalkd_with(URL, "check.")?
+  assert_eq(s.name, "beanstalkd")
+  queue.check_broker(s)?
+  closed(s)
+}
+
+// ================================================================ workers
+
+// Two stores (as two programs would have), three workers each: every job
+// runs once.
+fn test_two_workers_never_run_the_same_job() -> ! {
+  let s1 = queue_beanstalkd.on_beanstalkd_with(URL, "two.")?
+  let s2 = queue_beanstalkd.on_beanstalkd_with(URL, "two.")?
+  let ran: Channel[String] = channel()
+  let record = fn(j: queue.Job) -> ! {
+    ran.send(j.payload)
+  }
+  for i in 0..40 {
+    let _ = queue.push(s1, queue.job("once", "job {i}").tries(1))?
+  }
+  let a = queue.worker(s1).handle("once", record).serve("default", 3).poll_every(20).start()?
+  let b = queue.worker(s2).handle("once", record).serve("default", 3).poll_every(20).start()?
+
+  var seen: Map[String, Int] = {}
+  var twice = 0
+  for _ in 0..40 {
+    let p = ran.receive_within(20_000) ?? panic("a job never ran")
+    if (seen[p] ?? 0) > 0 {
+      twice += 1
+    }
+    seen[p] = 1
+  }
+  a.stop()
+  b.stop()
+  assert_eq(seen.len(), 40)
+  assert_eq(twice, 0)
+  assert_eq(ran.receive_within(500) ?? "nothing more", "nothing more")
+  closed(s1)
+  closed(s2)
+}
+
+// A worker hears of a job pushed through its store at once: with a poll
+// every 60 seconds, it still runs within moments.
+fn test_a_worker_is_woken_when_a_job_is_pushed() -> ! {
+  let s = queue_beanstalkd.on_beanstalkd_with(URL, "woken.")?
+  let ran: Channel[String] = channel()
+  let r = queue.worker(s).handle("ok", fn(j: queue.Job) -> ! { ran.send(j.payload) }).serve("woken", 1).poll_every(60_000).start()?
+  time.sleep(200)
+  let _ = queue.push(s, queue.job("ok", "now").on_queue("woken"))?
+  assert_eq(ran.receive_within(5_000) ?? "nothing", "now")
+  r.stop()
+  closed(s)
+}
+
+// ================================================================ what Beanstalkd keeps
+
+// Counts come from the tubes' own counters; clear empties a queue, its
+// dead tube, or both.
+fn test_counts_and_clear() -> ! {
+  let s = queue_beanstalkd.on_beanstalkd_with(URL, "counts.")?
+  let _ = queue.push(s, queue.job("k", "1").on_queue("emails"))?
+  let _ = queue.push(s, queue.job("k", "2").on_queue("emails").delay(60_000))?
+  let _ = queue.push(s, queue.job("k", "3").on_queue("emails"))?
+  let claim = s.claim
+  let finish = s.finish
+  let taken = claim("emails", 1)?
+  finish(taken[0], queue.Finish("dead", "gone", 0, true, 1, ""))?
+  let running = claim("emails", 1)?
+
+  let c = queue.counts(s)?
+  assert_eq(c["emails/ready"] ?? 0, 1)
+  assert_eq(c["emails/running"] ?? 0, 1)
+  assert_eq(c["emails/dead"] ?? 0, 1)
+
+  // A buried job counts as dead too.
+  let raw = beanstalkd.connect(URL)?
+  let _ = raw.put("counts.emails", "x")?
+  raw.watch(["counts.emails"])?
+  let r = raw.reserve_within(5_000)? ?? panic("not given")
+  raw.bury(r.id, 0)?
+  assert_eq((queue.counts(s)?)["emails/dead"] ?? 0, 2)
+
+  assert_eq(queue.clear(s, "emails", "dead")?, 1)
+  assert_eq(queue.clear(s, "", "")?, 2)
+  assert_eq(queue.clear(s, "emails", "done")?, 0)
+  let after = queue.counts(s)?
+  assert_eq(after["emails/ready"] ?? 0, 0)
+  assert_eq(after["emails/dead"] ?? 0, 0)
+  assert_eq(after["emails/running"] ?? 0, 1)
+  finish(running[0], queue.Finish("done", "", 0, true, 0, ""))?
+  raw.close()
+  closed(s)
+}
+
+// Looking up, listing and changing jobs by id: Beanstalkd can't, and says
+// so.
+fn test_what_beanstalkd_cant_do() -> ! {
+  let s = queue_beanstalkd.on_beanstalkd_with(URL, "cant.")?
+  let found = match queue.find(s, 1) {
+    ok(_) -> "found"
+    err(e) -> kind(e)
+  }
+  assert_eq(found, "Unavailable")
+  let listed = match queue.list(s, "ready", "", 10) {
+    ok(_) -> "listed"
+    err(e) -> kind(e)
+  }
+  assert_eq(listed, "Unavailable")
+  let change = s.change
+  let changed = match change(1, "retry") {
+    ok(_) -> "changed"
+    err(e) -> kind(e)
+  }
+  assert_eq(changed, "Unavailable")
+  let rescue = s.rescue
+  let prune = s.prune
+  assert_eq(rescue(0)?, 0)
+  assert_eq(prune(0)?, 0)
+  closed(s)
+}
+
+// Touching a job starts its time to run again: held past its first limit,
+// it isn't given to another. An id not held is left alone.
+fn test_touch_keeps_a_job() -> ! {
+  let s = queue_beanstalkd.on_beanstalkd_with(URL, "touch.")?
+  let _ = queue.push(s, queue.job("k", "long").with_timeout(1_000))?
+  let claim = s.claim
+  let touch = s.touch
+  let finish = s.finish
+  let j = claim("default", 1)? [0]
+  for _ in 0..4 {
+    time.sleep(700)
+    touch(j.id, "still at it")?
+  }
+  assert_eq(claim("default", 1)?.len(), 0)
+  touch(123, "not held")?
+  finish(j, queue.Finish("done", "", 0, true, 0, ""))?
+  closed(s)
+}
+
+// A job given again past its tries (its workers kept stopping) goes to the
+// dead tube instead.
+fn test_a_job_given_again_past_its_tries() -> ! {
+  let s = queue_beanstalkd.on_beanstalkd_with(URL, "tries.")?
+  let _ = queue.push(s, queue.job("k", "crashy").tries(1).with_timeout(500))?
+  let claim = s.claim
+  assert_eq(claim("default", 1)?.len(), 1)
+  time.sleep(2_500)
+  assert_eq(claim("default", 1)?.len(), 0)
+  assert_eq((queue.counts(s)?)["default/dead"] ?? 0, 1)
+  assert_eq(queue.clear(s, "default", "")?, 1)
+  closed(s)
+}
+
+// A message that isn't a job (put by another program) is buried, out of
+// the way.
+fn test_a_body_that_isnt_a_job() -> ! {
+  let s = queue_beanstalkd.on_beanstalkd_with(URL, "odd.")?
+  let raw = beanstalkd.connect(URL)?
+  let _ = raw.put("odd.default", "not json")?
+  let claim = s.claim
+  assert_eq(claim("default", 5)?.len(), 0)
+  assert_eq((queue.counts(s)?)["default/dead"] ?? 0, 1)
+  assert_eq(queue.clear(s, "", "dead")?, 0)
+  assert_eq(queue.clear(s, "", "ready")?, 1)
+  raw.close()
+  closed(s)
+}
+
+// A queue name Beanstalkd can't take as a tube.
+fn test_a_queue_name_beanstalkd_refuses() -> ! {
+  let s = queue_beanstalkd.on_beanstalkd(URL)?
+  let got = match queue.push(s, queue.job("k", "").on_queue("émails")) {
+    ok(_) -> "pushed"
+    err(e) -> kind(e)
+  }
+  assert_eq(got, "Invalid")
+  closed(s)
+}
+
+fn test_a_server_that_is_down() {
+  let got = match queue_beanstalkd.on_beanstalkd("beanstalk://127.0.0.1:1") {
+    ok(s) -> {
+      closed(s)
+      "connected"
+    }
+    err(e) -> kind(e)
+  }
+  assert_eq(got, "Unavailable")
+}
+
+// A store that's closed answers its workers' claims with Unavailable.
+fn test_a_closed_store() -> ! {
+  let s = queue_beanstalkd.on_beanstalkd_with(URL, "closed.")?
+  closed(s)
+  time.sleep(100)
+  let claim = s.claim
+  let got = match claim("default", 1) {
+    ok(_) -> "claimed"
+    err(e) -> kind(e)
+  }
+  assert_eq(got, "Unavailable")
+}
+
+// ================================================================ pretend servers
+
+fn listen(port: Int) -> net.Listener {
+  net.listen(port) ?? panic("port {port} is taken")
+}
+
+/*
+  A pretend server: the first connection (the store's pool) is held open
+  and never answered; the second (the one taking jobs) gets `answers`, one
+  per exchange, "<close>" closing it instead.
+*/
+fn pretend(l: net.Listener, answers: List[String]) {
+  let pool = l.accept() ?? panic("no pool")
+  let c = l.accept() ?? panic("no second connection")
+  for a in answers {
+    let _ = c.read_bytes()
+    if a == "<close>" {
+      break
+    }
+    let _ = c.write_bytes(a.to_bytes())
+  }
+  c.close()
+  time.sleep(500)
+  pool.close()
+}
+
+// Asking to wake on queues, then not any more; closing the store tells the
+// workers still waiting.
+fn test_wake_stop_and_close() -> ! {
+  let s = queue_beanstalkd.on_beanstalkd_with(URL, "wake.")?
+  let wake = s.wake
+  let first = wake(["a"])? ?? panic("no wake")
+  let second = wake(["b"])? ?? panic("no wake")
+  let stop = first.stop
+  stop()
+  let _ = queue.push(s, queue.job("k", "").on_queue("b"))?
+  assert_eq(second.ch.receive_within(5_000) ?? "nothing", "b")
+  assert_eq(first.ch.receive_within(1_000) ?? "closed", "closed")
+  closed(s)
+  assert_eq(second.ch.receive_within(1_000) ?? "closed", "closed")
+  let s2 = queue_beanstalkd.on_beanstalkd_with(URL, "wake.")?
+  assert_eq(queue.clear(s2, "b", "")?, 1)
+  closed(s2)
+}
+
+// The taking connection closes as it starts to watch the tube: the claim
+// fails, and the next one tries a new connection.
+fn test_a_connection_that_breaks_while_watching() -> ! {
+  let l = listen(51401)
+  spawn pretend(l, ["<close>"])
+  let s = queue_beanstalkd.on_beanstalkd("beanstalk://127.0.0.1:51401")?
+  let claim = s.claim
+  let got = match claim("default", 1) {
+    ok(_) -> "claimed"
+    err(e) -> kind(e)
+  }
+  assert_eq(got, "Unavailable")
+  closed(s)
+}
+
+// The taking connection closes while reserving: the claim fails, and the
+// connection is let go.
+fn test_a_connection_that_breaks_while_reserving() -> ! {
+  let l = listen(51402)
+  spawn pretend(l, ["WATCHING 2\r\n", "OK 18\r\n---\n- default\n- q\n\r\n", "WATCHING 1\r\n", "<close>"])
+  let s = queue_beanstalkd.on_beanstalkd("beanstalk://127.0.0.1:51402")?
+  let claim = s.claim
+  let got = match claim("q", 1) {
+    ok(_) -> "claimed"
+    err(e) -> kind(e)
+  }
+  assert_eq(got, "Unavailable")
+  closed(s)
+}
+
+// Deleting a finished job fails for a reason other than its being gone:
+// the finish says so.
+fn test_a_delete_the_server_refuses() -> ! {
+  let l = listen(51403)
+  let body = json.encode(queue_beanstalkd.Body(7, "k", "p", "q", 0, 0, 3, 5_000, none, "", "", ""))
+  let stats = "---\nreserves: 1\n"
+  spawn pretend(l, [
+    "WATCHING 2\r\n",
+    "OK 18\r\n---\n- default\n- q\n\r\n",
+    "WATCHING 1\r\n",
+    "RESERVED 70 {body.len()}\r\n{body}\r\n",
+    "OK {stats.len()}\r\n{stats}\r\n",
+    "INTERNAL_ERROR\r\n",
+  ])
+  let s = queue_beanstalkd.on_beanstalkd("beanstalk://127.0.0.1:51403")?
+  let claim = s.claim
+  let finish = s.finish
+  let j = claim("q", 1)? [0]
+  assert_eq(j.id, 7)
+  assert_eq(j.attempt, 1)
+  let got = match finish(j, queue.Finish("done", "", 0, true, 0, "")) {
+    ok -> "finished"
+    err(e) -> kind(e)
+  }
+  assert(got != "finished", "the server's refusal is given back: {got}")
+  closed(s)
+}
+
+// The store's pool connection finds a job to clear, but the server refuses
+// to delete it: clear says so.
+fn test_a_clear_the_server_refuses() -> ! {
+  let l = listen(51404)
+  // A peek, the pool checking what its connection watches, then the delete.
+  spawn pretend_pool(l, ["USING q\r\nFOUND 5 1\r\nx\r\n", "OK 14\r\n---\n- default\n\r\n", "INTERNAL_ERROR\r\n"])
+  let s = queue_beanstalkd.on_beanstalkd("beanstalk://127.0.0.1:51404")?
+  let got = match queue.clear(s, "q", "ready") {
+    ok(n) -> "cleared {n}"
+    err(e) -> kind(e)
+  }
+  assert(not got.starts_with("cleared"), "the server's refusal is given back: {got}")
+  closed(s)
+}
+
+// A pretend server answering the pool's connection (the first one).
+fn pretend_pool(l: net.Listener, answers: List[String]) {
+  let c = l.accept() ?? panic("no pool")
+  for a in answers {
+    let _ = c.read_bytes()
+    let _ = c.write_bytes(a.to_bytes())
+  }
+  time.sleep(500)
+  c.close()
+}

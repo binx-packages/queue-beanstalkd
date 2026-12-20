@@ -1,0 +1,484 @@
+/*
+  queue_beanstalkd: jobs for the BinX queue package, kept in Beanstalkd.
+
+    import queue
+    import queue_beanstalkd
+
+    let s = queue_beanstalkd.on_beanstalkd("beanstalk://127.0.0.1:11300")?
+    queue.push(s, queue.job("send_receipt", "1043"))?
+
+  Beanstalkd is a work queue: it hands each job to one worker, gives it
+  again if that worker doesn't finish within its time to run, and keeps
+  priorities and delays itself. It keeps no table of jobs, so this store
+  passes `queue.check_broker`, and answers what Beanstalkd can't do
+  (looking a job up, listing jobs) with Unavailable.
+
+  A queue is a tube of the same name (after a prefix, if given). A job's
+  body is JSON: the queue's fields, and its own id, which stays the same
+  when the job is tried again (Beanstalkd's id doesn't). Dead jobs go to
+  the tube `<queue>.dead`, with their last error.
+*/
+
+import beanstalkd
+import crypto
+import json
+import queue
+import time
+
+// ================================================================ the store
+
+/*
+  The store on a Beanstalkd server: a pool of 4 connections to put jobs,
+  and one connection per queue taking jobs (a reserved job belongs to the
+  connection that reserved it). `url` is as the beanstalkd package reads
+  it: beanstalk://host:port.
+*/
+fn on_beanstalkd(url: String) -> queue.Store! {
+  on_beanstalkd_with(url, "")
+}
+
+/*
+  The same, with a prefix for every tube: several apps on one server, or
+  tests. Tubes have letters, digits and - + / ; . $ _ ( ), so the prefix
+  and the queue names do too.
+*/
+fn on_beanstalkd_with(url: String, prefix: String) -> queue.Store! {
+  // The pool connects at once: a server that's down fails here.
+  let pool = beanstalkd.pool(url, 4)?
+  let holder: Channel[Ask] = channel()
+  spawn hold(holder, url)
+  let hub: Channel[Tell] = channel()
+  spawn wake_hub(hub)
+  beanstalkd_store(pool, holder, hub, prefix)
+}
+
+// What a job's body carries: the queue's fields as JSON.
+type Body {
+  id: Int
+  kind: String
+  payload: String
+  queue: String
+  priority: Int
+  base: Int              // attempts before this message (Beanstalkd counts the rest)
+  max_attempts: Int
+  timeout_ms: Int
+  unique_key: String?
+  trace: String
+  options: String
+  last_error: String
+}
+
+private fn body_of(j: queue.Job, base: Int, error: String) -> String {
+  json.encode(Body(j.id, j.kind, j.payload, j.queue, j.priority, base, j.max_attempts, j.timeout_ms,
+    j.unique_key, j.trace, queue.options_of(j), error))
+}
+
+// The job a body is, at its `attempt`.
+private fn job_of(b: Body, attempt: Int) -> queue.Job {
+  let j = queue.Job(b.id, b.kind, b.payload, b.queue, b.priority, attempt, b.max_attempts,
+    b.timeout_ms, 0, 0, b.unique_key, b.trace, 0, false, [], 0, 0, 0, false, {})
+  queue.with_options(j, b.options)
+}
+
+/*
+  How long Beanstalkd lets a worker hold a job before giving it to another:
+  the job's time limit, and a second more, so a worker stopping a job at
+  its limit gets to say so first.
+*/
+private fn time_to_run(j: queue.Job) -> Int {
+  j.timeout_ms + 1_000
+}
+
+private fn beanstalkd_store(pool: beanstalkd.Conn, holder: Channel[Ask], hub: Channel[Tell], prefix: String) -> queue.Store {
+  queue.Store(
+    "beanstalkd",
+  // push
+    fn(jobs: List[queue.Job]) -> List[Int]! {
+    var ids: List[Int] = []
+    for j in jobs {
+      var out = j
+      out.id = new_id()
+      let now = time.now().unix_ms()
+      let wait = if j.at_ms > 0 { j.at_ms - now } else { j.delay_ms }
+      let settings = beanstalkd.settings().with_priority(j.priority).delay(if wait > 0 { wait } else { 0 }).time_to_run(time_to_run(j))
+      let _ = pool.put_with("{prefix}{j.queue}", body_of(out, 0, ""), settings)?
+      hub.send(Pushed(j.queue))
+      ids.push(out.id)
+    }
+    ids
+  },
+  // claim
+    fn(name: String, n: Int) -> List[queue.Job]! {
+    let reply: Channel[List[queue.Job]!] = channel()
+    holder.send(Claim("{prefix}{name}", n, reply))
+    reply.receive() ?? []
+  },
+  // finish
+    fn(j: queue.Job, f: queue.Finish) -> ! {
+    let tube = "{prefix}{j.queue}"
+    if f.state == "ready" {
+      // Its errors and meta changed: put again, as a new message carrying
+      // the attempts so far, then the old one goes.
+      var again = j
+      again.exceptions = f.errors
+      let base = if f.counted { j.attempt } else { j.attempt - 1 }
+      let settings = beanstalkd.settings().with_priority(j.priority).delay(f.retry_in_ms).time_to_run(time_to_run(j))
+      let _ = pool.put_with(tube, body_of(again, base, f.error), settings)?
+    } else if f.state == "dead" {
+      var dead = j
+      dead.exceptions = f.errors
+      let _ = pool.put_with("{tube}.dead", body_of(dead, j.attempt, f.error), beanstalkd.settings())?
+    }
+    let reply: Channel[Int!] = channel()
+    holder.send(Delete(j.id, reply))
+    let _ = reply.receive() ?? 0
+  },
+  // touch: Beanstalkd keeps no progress, but the job's time to run starts
+  // again, as a worker still at it.
+    fn(id: Int, _progress: String) -> ! {
+    let reply: Channel[Int!] = channel()
+    holder.send(Touch(id, reply))
+    let _ = reply.receive() ?? 0
+  },
+  // find
+    fn(_id: Int) -> queue.Stored?! {
+    Unavailable("queue_beanstalkd: Beanstalkd can't look a job up by the queue's id; queue.counts gives how many wait")
+  },
+  // list
+    fn(_state: String, _name: String, _n: Int) -> List[queue.Stored]! {
+    Unavailable("queue_beanstalkd: Beanstalkd can't list jobs; queue.counts gives how many wait")
+  },
+  // change
+    fn(_id: Int, _what: String) -> Bool! {
+    Unavailable("queue_beanstalkd: Beanstalkd can't find a job by the queue's id to retry, cancel or delete it; dead jobs wait in the tube <queue>.dead")
+  },
+  // clear: deletes a queue's waiting jobs (state "ready"), its dead ones
+  // ("dead"), or both ("")
+    fn(name: String, state: String) -> Int! {
+    var n = 0
+    for q in queues(pool, prefix, name)? {
+      if state == "" or state == "ready" {
+        n += drain(pool, "{prefix}{q}")?
+      }
+      if state == "" or state == "dead" {
+        n += drain(pool, "{prefix}{q}.dead")?
+      }
+    }
+    n
+  },
+  // counts: from each tube's counters
+    fn() -> Map[String, Int]! {
+    var out: Map[String, Int] = {}
+    for t in pool.tubes()? {
+      if not t.starts_with(prefix) {
+        continue
+      }
+      let st = pool.stats_tube(t)? ?? {}
+      let ready = number(st, "current-jobs-ready") + number(st, "current-jobs-delayed")
+      let running = number(st, "current-jobs-reserved")
+      let name = t.slice(prefix.len(), t.len())
+      if name.ends_with(".dead") {
+        out = add_count(out, "{name.slice(0, name.len() - 5)}/dead", ready + number(st, "current-jobs-buried"))
+      } else {
+        out = add_count(out, "{name}/ready", ready)
+        out = add_count(out, "{name}/running", running)
+        out = add_count(out, "{name}/dead", number(st, "current-jobs-buried"))
+      }
+    }
+    out
+  },
+  // rescue: Beanstalkd gives a job again itself after its time to run
+    fn(_grace: Int) -> Int! { 0 },
+  // prune: finished jobs aren't kept
+    fn(_ms: Int) -> Int! { 0 },
+  // wake: this program's workers, told by its pushes; workers in other
+  // programs look on their timer
+    fn(names: List[String]) -> queue.Wake?! {
+    let ch: Channel[String] = channel()
+    let id = crypto.random_bytes(6).hex()
+    hub.send(Watch(id, names, ch))
+    queue.Wake(ch, fn() { hub.send(Unwatch(id)) })
+  },
+    none,
+    fn() {
+    holder.send(Stop)
+    hub.send(Quit)
+    pool.close()
+  },
+  )
+}
+
+// A job's id: random, positive, and safe as a JSON number everywhere.
+private fn new_id() -> Int {
+  let b = crypto.random_bytes(6)
+  var n = 0
+  for i in 0..6 {
+    n = n * 256 + b.byte(i)
+  }
+  n + 1
+}
+
+// A count from a tube's counters.
+private fn number(st: Map[String, String], key: String) -> Int {
+  (st[key] ?? "0").to_int() ?? 0
+}
+
+// `counts` with `n` more under `key` (left out while 0).
+private fn add_count(counts: Map[String, Int], key: String, n: Int) -> Map[String, Int] {
+  var out = counts
+  if n > 0 {
+    out[key] = (out[key] ?? 0) + n
+  }
+  out
+}
+
+// The queues `clear` works on: the one named, or every queue of the prefix.
+private fn queues(pool: beanstalkd.Conn, prefix: String, name: String) -> List[String]! {
+  if name != "" {
+    return [name]
+  }
+  var out: List[String] = []
+  for t in pool.tubes()? {
+    if t.starts_with(prefix) and not t.ends_with(".dead") {
+      out.push(t.slice(prefix.len(), t.len()))
+    }
+  }
+  out
+}
+
+// Deletes every job of a tube that isn't held by a worker: ready, delayed
+// and buried. A job a worker takes meanwhile is left to it.
+private fn drain(pool: beanstalkd.Conn, tube: String) -> Int! {
+  var n = 0
+  for peek in [0, 1, 2] {
+    while true {
+      let next = if peek == 0 { pool.peek_ready(tube)? } else if peek == 1 { pool.peek_delayed(tube)? } else { pool.peek_buried(tube)? }
+      match next {
+        none -> break
+        some(j) -> {
+          pool.delete(j.id) catch e {
+            if not e.message.contains("no job") {
+              return e
+            }
+          }
+          n += 1
+        }
+      }
+    }
+  }
+  n
+}
+
+// ================================================================ holding reserved jobs
+
+/*
+  A reserved job belongs to the connection that reserved it: only that one
+  may delete it, give it back or touch it. One process holds a connection
+  per queue, and every job each reserved, so a finish from any process
+  reaches the right connection.
+*/
+enum Ask {
+  Claim(tube: String, n: Int, reply: Channel[List[queue.Job]!])
+  Delete(id: Int, reply: Channel[Int!])
+  Touch(id: Int, reply: Channel[Int!])
+  Stop
+}
+
+// A job held: the connection that reserved it, and Beanstalkd's id.
+type Held {
+  conn: beanstalkd.Conn
+  bid: Int
+}
+
+private fn hold(box: Channel[Ask], url: String) {
+  var conns: Map[String, beanstalkd.Conn] = {}
+  var held: Map[Int, Held] = {}
+  var stopped = false
+  for a in box {
+    match a {
+      Claim(tube, n, reply) -> {
+        // Closed: workers still asking are told, not left waiting.
+        if stopped {
+          reply.send(Unavailable("queue_beanstalkd: the store is closed"))
+          continue
+        }
+        match taking(conns, url, tube) {
+          err(e) -> reply.send(e)
+          ok(c) -> {
+            conns[tube] = c
+            match reserve(c, tube, n) {
+              ok(got) -> {
+                for g in got {
+                  held[g.job.id] = Held(c, g.bid)
+                }
+                var jobs: List[queue.Job] = []
+                for g in got {
+                  jobs.push(g.job)
+                }
+                reply.send(jobs)
+              }
+              err(e) -> {
+                // A broken connection: closed, so its jobs go back, and
+                // made again next time.
+                c.close()
+                let _ = conns.remove(tube)
+                reply.send(e)
+              }
+            }
+          }
+        }
+      }
+      Delete(id, reply) -> {
+        match held[id] {
+          none -> reply.send(0)
+          some(h) -> {
+            let _ = held.remove(id)
+            // Gone already (given to another worker, who finished it):
+            // nothing to do.
+            h.conn.delete(h.bid) catch e {
+              if not e.message.contains("no job") {
+                reply.send(e)
+                continue
+              }
+            }
+            reply.send(0)
+          }
+        }
+      }
+      Touch(id, reply) -> {
+        match held[id] {
+          none -> reply.send(0)
+          some(h) -> {
+            h.conn.touch(h.bid) catch ignored {}
+            reply.send(0)
+          }
+        }
+      }
+      Stop -> {
+        for t in conns.keys() {
+          (conns[t] ?? panic("no connection")).close()
+        }
+        conns = {}
+        held = {}
+        stopped = true
+      }
+    }
+  }
+}
+
+// The connection taking a tube's jobs: the one kept, or a new one watching
+// only that tube.
+private fn taking(conns: Map[String, beanstalkd.Conn], url: String, tube: String) -> beanstalkd.Conn! {
+  match conns[tube] {
+    some(c) -> return c
+    none -> {}
+  }
+  let c = beanstalkd.connect(url)?
+  c.watch([tube]) catch e {
+    c.close()
+    return e
+  }
+  c
+}
+
+// A job taken, and Beanstalkd's id for it.
+type Got {
+  job: queue.Job
+  bid: Int
+}
+
+/*
+  Takes up to `n` jobs that are ready now. A job's attempt is the attempts
+  its body carries plus the times Beanstalkd has given this message (so a
+  job given again after its worker stopped counts that try). One past its
+  tries that way goes to the dead tube; a body that isn't a job is buried,
+  out of the way.
+*/
+private fn reserve(c: beanstalkd.Conn, tube: String, n: Int) -> List[Got]! {
+  var out: List[Got] = []
+  while out.len() < n {
+    /*
+      DEADLINE_SOON: a job this connection holds is about to run out of
+      time. Nothing more is taken now (a worker is still at that job), and
+      the connection is kept: closing it would give back every job it holds.
+    */
+    let next = c.reserve_within(0) catch e {
+      if (e.fields["code"] ?? "") == "DEADLINE_SOON" {
+        return out
+      }
+      return e
+    }
+    match next {
+      none -> break
+      some(r) -> {
+        let parsed: Body? = json.decode(r.text())
+        match parsed {
+          none -> c.bury(r.id, 0)?
+          some(b) -> {
+            let st = c.stats_job(r.id)? ?? {}
+            let attempt = b.base + number(st, "reserves")
+            if attempt > b.max_attempts {
+              var dead = b
+              dead.base = attempt - 1
+              dead.last_error = "its worker stopped while running it"
+              let _ = c.put_with("{tube}.dead", json.encode(dead), beanstalkd.settings())?
+              c.delete(r.id)?
+            } else {
+              out.push(Got(job_of(b, attempt), r.id))
+            }
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+// ================================================================ waking workers in this program
+
+enum Tell {
+  Watch(id: String, names: List[String], ch: Channel[String])
+  Unwatch(id: String)
+  Pushed(queue: String)
+  Quit
+}
+
+type Watcher {
+  id: String
+  names: List[String]
+  ch: Channel[String]
+}
+
+// The workers waiting on a store, told of each job pushed to their queues.
+private fn wake_hub(box: Channel[Tell]) {
+  var watching: List[Watcher] = []
+  for a in box {
+    match a {
+      Watch(id, names, ch) -> watching.push(Watcher(id, names, ch))
+      Unwatch(id) -> {
+        var kept: List[Watcher] = []
+        for w in watching {
+          if w.id == id {
+            w.ch.close()
+          } else {
+            kept.push(w)
+          }
+        }
+        watching = kept
+      }
+      Pushed(q) -> {
+        for w in watching {
+          if queue.listed(w.names, q) {
+            w.ch.send(q)
+          }
+        }
+      }
+      Quit -> {
+        for w in watching {
+          w.ch.close()
+        }
+        return
+      }
+    }
+  }
+}
