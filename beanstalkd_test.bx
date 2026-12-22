@@ -161,7 +161,7 @@ fn test_touch_keeps_a_job() -> ! {
   let claim = s.claim
   let touch = s.touch
   let finish = s.finish
-  let j = claim("default", 1)? [0]
+  let j = claim("default", 1)?[0]
   for _ in 0..4 {
     time.sleep(700)
     touch(j.id, "still at it")?
@@ -338,7 +338,7 @@ fn test_a_delete_the_server_refuses() -> ! {
   let s = queue_beanstalkd.on_beanstalkd("beanstalk://127.0.0.1:51403")?
   let claim = s.claim
   let finish = s.finish
-  let j = claim("q", 1)? [0]
+  let j = claim("q", 1)?[0]
   assert_eq(j.id, 7)
   assert_eq(j.attempt, 1)
   let got = match finish(j, queue.Finish("done", "", 0, true, 0, "")) {
