@@ -4,5 +4,17 @@
   "dependencies": {
     "beanstalkd": "github.com/binx-packages/beanstalkd@main",
     "queue": "github.com/binx-packages/queue@main"
+  },
+  "permissions": {
+    "beanstalkd": [
+      "network"
+    ],
+    "postgres": [
+      "network"
+    ],
+    "queue": [
+      "network",
+      "files"
+    ]
   }
 }

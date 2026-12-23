@@ -201,7 +201,10 @@ private fn beanstalkd_store(pool: beanstalkd.Conn, holder: Channel[Ask], hub: Ch
   },
     none,
     fn() {
-    holder.send(Stop)
+    // Until its connections are closed: the program may end right after.
+    let done: Channel[Bool] = channel()
+    holder.send(Stop(done))
+    let _ = done.receive_within(5_000)
     hub.send(Quit)
     pool.close()
   },
@@ -281,7 +284,7 @@ enum Ask {
   Claim(tube: String, n: Int, reply: Channel[List[queue.Job]!])
   Delete(id: Int, reply: Channel[Int!])
   Touch(id: Int, reply: Channel[Int!])
-  Stop
+  Stop(done: Channel[Bool])
 }
 
 // A job held: the connection that reserved it, and Beanstalkd's id.
@@ -354,13 +357,14 @@ private fn hold(box: Channel[Ask], url: String) {
           }
         }
       }
-      Stop -> {
+      Stop(done) -> {
         for t in conns.keys() {
           (conns[t] ?? panic("no connection")).close()
         }
         conns = {}
         held = {}
         stopped = true
+        done.send(true)
       }
     }
   }
