@@ -92,122 +92,122 @@ private fn time_to_run(j: queue.Job) -> Int {
 private fn beanstalkd_store(pool: beanstalkd.Conn, holder: Channel[Ask], hub: Channel[Tell], prefix: String) -> queue.Store {
   queue.Store(
     "beanstalkd",
-  // push
+    // push
     fn(jobs: List[queue.Job]) -> List[Int]! {
-    var ids: List[Int] = []
-    for j in jobs {
-      var out = j
-      out.id = new_id()
-      let now = time.now().unix_ms()
-      let wait = if j.at_ms > 0 { j.at_ms - now } else { j.delay_ms }
-      let settings = beanstalkd.settings().with_priority(j.priority).delay(if wait > 0 { wait } else { 0 }).time_to_run(time_to_run(j))
-      let _ = pool.put_with("{prefix}{j.queue}", body_of(out, 0, ""), settings)?
-      hub.send(Pushed(j.queue))
-      ids.push(out.id)
-    }
-    ids
-  },
-  // claim
+      var ids: List[Int] = []
+      for j in jobs {
+        var out = j
+        out.id = new_id()
+        let now = time.now().unix_ms()
+        let wait = if j.at_ms > 0 { j.at_ms - now } else { j.delay_ms }
+        let settings = beanstalkd.settings().with_priority(j.priority).delay(if wait > 0 { wait } else { 0 }).time_to_run(time_to_run(j))
+        let _ = pool.put_with("{prefix}{j.queue}", body_of(out, 0, ""), settings)?
+        hub.send(Pushed(j.queue))
+        ids.push(out.id)
+      }
+      ids
+    },
+    // claim
     fn(name: String, n: Int) -> List[queue.Job]! {
-    let reply: Channel[List[queue.Job]!] = channel()
-    holder.send(Claim("{prefix}{name}", n, reply))
-    reply.receive() ?? []
-  },
-  // finish
+      let reply: Channel[List[queue.Job]!] = channel()
+      holder.send(Claim("{prefix}{name}", n, reply))
+      reply.receive() ?? []
+    },
+    // finish
     fn(j: queue.Job, f: queue.Finish) -> ! {
-    let tube = "{prefix}{j.queue}"
-    if f.state == "ready" {
-      // Its errors and meta changed: put again, as a new message carrying
-      // the attempts so far, then the old one goes.
-      var again = j
-      again.exceptions = f.errors
-      let base = if f.counted { j.attempt } else { j.attempt - 1 }
-      let settings = beanstalkd.settings().with_priority(j.priority).delay(f.retry_in_ms).time_to_run(time_to_run(j))
-      let _ = pool.put_with(tube, body_of(again, base, f.error), settings)?
-    } else if f.state == "dead" {
-      var dead = j
-      dead.exceptions = f.errors
-      let _ = pool.put_with("{tube}.dead", body_of(dead, j.attempt, f.error), beanstalkd.settings())?
-    }
-    let reply: Channel[Int!] = channel()
-    holder.send(Delete(j.id, reply))
-    let _ = reply.receive() ?? 0
-  },
-  // touch: Beanstalkd keeps no progress, but the job's time to run starts
-  // again, as a worker still at it.
+      let tube = "{prefix}{j.queue}"
+      if f.state == "ready" {
+        // Its errors and meta changed: put again, as a new message carrying
+        // the attempts so far, then the old one goes.
+        var again = j
+        again.exceptions = f.errors
+        let base = if f.counted { j.attempt } else { j.attempt - 1 }
+        let settings = beanstalkd.settings().with_priority(j.priority).delay(f.retry_in_ms).time_to_run(time_to_run(j))
+        let _ = pool.put_with(tube, body_of(again, base, f.error), settings)?
+      } else if f.state == "dead" {
+        var dead = j
+        dead.exceptions = f.errors
+        let _ = pool.put_with("{tube}.dead", body_of(dead, j.attempt, f.error), beanstalkd.settings())?
+      }
+      let reply: Channel[Int!] = channel()
+      holder.send(Delete(j.id, reply))
+      let _ = reply.receive() ?? 0
+    },
+    // touch: Beanstalkd keeps no progress, but the job's time to run starts
+    // again, as a worker still at it.
     fn(id: Int, _progress: String) -> ! {
-    let reply: Channel[Int!] = channel()
-    holder.send(Touch(id, reply))
-    let _ = reply.receive() ?? 0
-  },
-  // find
+      let reply: Channel[Int!] = channel()
+      holder.send(Touch(id, reply))
+      let _ = reply.receive() ?? 0
+    },
+    // find
     fn(_id: Int) -> queue.Stored?! {
-    Unavailable("queue_beanstalkd: Beanstalkd can't look a job up by the queue's id; queue.counts gives how many wait")
-  },
-  // list
+      Unavailable("queue_beanstalkd: Beanstalkd can't look a job up by the queue's id; queue.counts gives how many wait")
+    },
+    // list
     fn(_state: String, _name: String, _n: Int) -> List[queue.Stored]! {
-    Unavailable("queue_beanstalkd: Beanstalkd can't list jobs; queue.counts gives how many wait")
-  },
-  // change
+      Unavailable("queue_beanstalkd: Beanstalkd can't list jobs; queue.counts gives how many wait")
+    },
+    // change
     fn(_id: Int, _what: String) -> Bool! {
-    Unavailable("queue_beanstalkd: Beanstalkd can't find a job by the queue's id to retry, cancel or delete it; dead jobs wait in the tube <queue>.dead")
-  },
-  // clear: deletes a queue's waiting jobs (state "ready"), its dead ones
-  // ("dead"), or both ("")
+      Unavailable("queue_beanstalkd: Beanstalkd can't find a job by the queue's id to retry, cancel or delete it; dead jobs wait in the tube <queue>.dead")
+    },
+    // clear: deletes a queue's waiting jobs (state "ready"), its dead ones
+    // ("dead"), or both ("")
     fn(name: String, state: String) -> Int! {
-    var n = 0
-    for q in queues(pool, prefix, name)? {
-      if state == "" or state == "ready" {
-        n += drain(pool, "{prefix}{q}")?
+      var n = 0
+      for q in queues(pool, prefix, name)? {
+        if state == "" or state == "ready" {
+          n += drain(pool, "{prefix}{q}")?
+        }
+        if state == "" or state == "dead" {
+          n += drain(pool, "{prefix}{q}.dead")?
+        }
       }
-      if state == "" or state == "dead" {
-        n += drain(pool, "{prefix}{q}.dead")?
-      }
-    }
-    n
-  },
-  // counts: from each tube's counters
+      n
+    },
+    // counts: from each tube's counters
     fn() -> Map[String, Int]! {
-    var out: Map[String, Int] = {}
-    for t in pool.tubes()? {
-      if not t.starts_with(prefix) {
-        continue
+      var out: Map[String, Int] = {}
+      for t in pool.tubes()? {
+        if not t.starts_with(prefix) {
+          continue
+        }
+        let st = pool.stats_tube(t)? ?? {}
+        let ready = number(st, "current-jobs-ready") + number(st, "current-jobs-delayed")
+        let running = number(st, "current-jobs-reserved")
+        let name = t.slice(prefix.len(), t.len())
+        if name.ends_with(".dead") {
+          out = add_count(out, "{name.slice(0, name.len() - 5)}/dead", ready + number(st, "current-jobs-buried"))
+        } else {
+          out = add_count(out, "{name}/ready", ready)
+          out = add_count(out, "{name}/running", running)
+          out = add_count(out, "{name}/dead", number(st, "current-jobs-buried"))
+        }
       }
-      let st = pool.stats_tube(t)? ?? {}
-      let ready = number(st, "current-jobs-ready") + number(st, "current-jobs-delayed")
-      let running = number(st, "current-jobs-reserved")
-      let name = t.slice(prefix.len(), t.len())
-      if name.ends_with(".dead") {
-        out = add_count(out, "{name.slice(0, name.len() - 5)}/dead", ready + number(st, "current-jobs-buried"))
-      } else {
-        out = add_count(out, "{name}/ready", ready)
-        out = add_count(out, "{name}/running", running)
-        out = add_count(out, "{name}/dead", number(st, "current-jobs-buried"))
-      }
-    }
-    out
-  },
-  // rescue: Beanstalkd gives a job again itself after its time to run
+      out
+    },
+    // rescue: Beanstalkd gives a job again itself after its time to run
     fn(_grace: Int) -> Int! { 0 },
-  // prune: finished jobs aren't kept
+    // prune: finished jobs aren't kept
     fn(_ms: Int) -> Int! { 0 },
-  // wake: this program's workers, told by its pushes; workers in other
-  // programs look on their timer
+    // wake: this program's workers, told by its pushes; workers in other
+    // programs look on their timer
     fn(names: List[String]) -> queue.Wake?! {
-    let ch: Channel[String] = channel()
-    let id = crypto.random_bytes(6).hex()
-    hub.send(Watch(id, names, ch))
-    queue.Wake(ch, fn() { hub.send(Unwatch(id)) })
-  },
+      let ch: Channel[String] = channel()
+      let id = crypto.random_bytes(6).hex()
+      hub.send(Watch(id, names, ch))
+      queue.Wake(ch, fn() { hub.send(Unwatch(id)) })
+    },
     none,
     fn() {
-    // Until its connections are closed: the program may end right after.
-    let done: Channel[Bool] = channel()
-    holder.send(Stop(done))
-    let _ = done.receive_within(5_000)
-    hub.send(Quit)
-    pool.close()
-  },
+      // Until its connections are closed: the program may end right after.
+      let done: Channel[Bool] = channel()
+      holder.send(Stop(done))
+      let _ = done.receive_within(5_000)
+      hub.send(Quit)
+      pool.close()
+    },
   )
 }
 
