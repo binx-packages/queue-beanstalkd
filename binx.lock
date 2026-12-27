@@ -2,19 +2,19 @@
   "comment": "Written by binx: the exact version of every package. Commit it.",
   "packages": {
     "github.com/binx-packages/beanstalkd": {
-      "version": "main",
-      "commit": "7406b01ae8edf1e85899be48e93eb01339abf763",
-      "sha256": "0c8c3605d83f89e5a2e7307566bb4d5e05d9a624a49ecc2034fbaf9475eb4f7b"
+      "version": "v0.1.0",
+      "commit": "ebf1a73b72fef3d5895de15df7ac3313c6f79894",
+      "sha256": "f520bad694cf076a9bf4b748f96bc2da3e5e3b670beec2af06b1203c70220487"
     },
     "github.com/binx-packages/postgres": {
-      "version": "main",
-      "commit": "dbcbf2d91a24d0be3d3eb297fe735f394258a2ca",
-      "sha256": "8d2ab22bfa35d9b4ed5b4e5d90a3318aea2df0a11bc7baa4e34147765b9a22d5"
+      "version": "v0.1.0",
+      "commit": "b363f2e0ffa725fb1b9febc384b8603c167165e4",
+      "sha256": "cdceca354313d242922d1fa9bbd461345c1c5c0bd5d7bcead156e854c2d0f5e7"
     },
     "github.com/binx-packages/queue": {
-      "version": "main",
-      "commit": "6f893a5dc3ee92db94c0c5c69490c8d2cc4a55a0",
-      "sha256": "65c706aa2fa1e13ec89d548845cee7e86bdb513fdd3d13dff2c9095e1826f547"
+      "version": "v0.1.0",
+      "commit": "f2df27ea7a6d433e1fff8fdccd749d33ab97d0a5",
+      "sha256": "d58f5e757719dd69fdf816b163f807f96166b37eec5f90bc32f96b1405788f2a"
     }
   }
 }
