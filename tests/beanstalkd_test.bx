@@ -114,9 +114,9 @@ fn test_counts_and_clear() -> ! {
   raw.bury(r.id, 0)?
   assert_eq((queue.counts(s)?)["emails/dead"] ?? 0, 2)
 
-  assert_eq(queue.clear(s, "emails", "dead")?, 1)
-  assert_eq(queue.clear(s, "", "")?, 2)
-  assert_eq(queue.clear(s, "emails", "done")?, 0)
+  assert_eq(queue.clear(s, "emails", queue.Dead)?, 1)
+  assert_eq(queue.clear(s, "", none)?, 2)
+  assert_eq(queue.clear(s, "emails", queue.Done)?, 0)
   let after = queue.counts(s)?
   assert_eq(after["emails/ready"] ?? 0, 0)
   assert_eq(after["emails/dead"] ?? 0, 0)
@@ -135,7 +135,7 @@ fn test_what_beanstalkd_cant_do() -> ! {
     err(e) -> kind(e)
   }
   assert_eq(found, "Unavailable")
-  let listed = match queue.list(s, "ready", "", 10) {
+  let listed = match queue.list(s, queue.Ready, "", 10) {
     ok(_) -> "listed"
     err(e) -> kind(e)
   }
@@ -192,7 +192,7 @@ fn test_a_job_given_again_past_its_tries() -> ! {
     time.sleep(100)
   }
   assert_eq(dead, 1)
-  assert_eq(queue.clear(s, "default", "")?, 1)
+  assert_eq(queue.clear(s, "default", none)?, 1)
   closed(s)
 }
 
@@ -205,8 +205,8 @@ fn test_a_body_that_isnt_a_job() -> ! {
   let claim = s.claim
   assert_eq(claim("default", 5)?.len(), 0)
   assert_eq((queue.counts(s)?)["default/dead"] ?? 0, 1)
-  assert_eq(queue.clear(s, "", "dead")?, 0)
-  assert_eq(queue.clear(s, "", "ready")?, 1)
+  assert_eq(queue.clear(s, "", queue.Dead)?, 0)
+  assert_eq(queue.clear(s, "", queue.Ready)?, 1)
   raw.close()
   closed(s)
 }
@@ -287,7 +287,7 @@ fn test_wake_stop_and_close() -> ! {
   closed(s)
   assert_eq(second.ch.receive_within(1_000).value() ?? "closed", "closed")
   let s2 = queue_beanstalkd.on_beanstalkd_with(URL, "wake.")?
-  assert_eq(queue.clear(s2, "b", "")?, 1)
+  assert_eq(queue.clear(s2, "b", none)?, 1)
   closed(s2)
 }
 
@@ -356,7 +356,7 @@ fn test_a_clear_the_server_refuses() -> ! {
   // A peek, the pool checking what its connection watches, then the delete.
   spawn pretend_pool(l, ["USING q\r\nFOUND 5 1\r\nx\r\n", "OK 14\r\n---\n- default\n\r\n", "INTERNAL_ERROR\r\n"])
   let s = queue_beanstalkd.on_beanstalkd("beanstalk://127.0.0.1:20404")?
-  let got = match queue.clear(s, "q", "ready") {
+  let got = match queue.clear(s, "q", queue.Ready) {
     ok(n) -> "cleared {n}"
     err(e) -> kind(e)
   }

@@ -116,7 +116,7 @@ private fn beanstalkd_store(pool: beanstalkd.Conn, holder: Channel[Ask], hub: Ch
     // finish
     fn(j: queue.Job, f: queue.Finish) -> ! {
       let tube = "{prefix}{j.queue}"
-      if f.state == "ready" {
+      if f.state == queue.Ready {
         // Its errors and meta changed: put again, as a new message carrying
         // the attempts so far, then the old one goes.
         var again = j
@@ -124,7 +124,7 @@ private fn beanstalkd_store(pool: beanstalkd.Conn, holder: Channel[Ask], hub: Ch
         let base = if f.counted { j.attempt } else { j.attempt - 1 }
         let settings = beanstalkd.settings().with_priority(j.priority).delay(f.retry_in_ms).time_to_run(time_to_run(j))
         let _ = pool.put_with(tube, body_of(again, base, f.error), settings)?
-      } else if f.state == "dead" {
+      } else if f.state == queue.Dead {
         var dead = j
         dead.exceptions = f.errors
         let _ = pool.put_with("{tube}.dead", body_of(dead, j.attempt, f.error), beanstalkd.settings())?
@@ -145,22 +145,22 @@ private fn beanstalkd_store(pool: beanstalkd.Conn, holder: Channel[Ask], hub: Ch
       Unavailable("queue_beanstalkd: Beanstalkd can't look a job up by the queue's id; queue.counts gives how many wait")
     },
     // list
-    fn(_state: String, _name: String, _n: Int) -> List[queue.Stored]! {
+    fn(_state: queue.State?, _name: String, _n: Int) -> List[queue.Stored]! {
       Unavailable("queue_beanstalkd: Beanstalkd can't list jobs; queue.counts gives how many wait")
     },
     // change
-    fn(_id: Int, _what: String) -> Bool! {
+    fn(_id: Int, _what: queue.Change) -> Bool! {
       Unavailable("queue_beanstalkd: Beanstalkd can't find a job by the queue's id to retry, cancel or delete it; dead jobs wait in the tube <queue>.dead")
     },
     // clear: deletes a queue's waiting jobs (state "ready"), its dead ones
     // ("dead"), or both ("")
-    fn(name: String, state: String) -> Int! {
+    fn(name: String, state: queue.State?) -> Int! {
       var n = 0
       for q in queues(pool, prefix, name)? {
-        if state == "" or state == "ready" {
+        if wanted(state, queue.Ready) {
           n += drain(pool, "{prefix}{q}")?
         }
-        if state == "" or state == "dead" {
+        if wanted(state, queue.Dead) {
           n += drain(pool, "{prefix}{q}.dead")?
         }
       }
@@ -484,5 +484,13 @@ private fn wake_hub(box: Channel[Tell]) {
         return
       }
     }
+  }
+}
+
+// Is it one of the jobs asked for: those in `state`, or any (`none`)?
+private fn wanted(state: queue.State?, one: queue.State) -> Bool {
+  match state {
+    some(s) -> s == one
+    none -> true
   }
 }
