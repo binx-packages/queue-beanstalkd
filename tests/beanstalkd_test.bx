@@ -13,7 +13,7 @@ import queue
 import queue_beanstalkd
 import time
 
-let URL = "beanstalk://127.0.0.1:51400"
+let URL = "beanstalk://127.0.0.1:20400"
 
 fn closed(s: queue.Store) {
   let close = s.close
@@ -294,9 +294,9 @@ fn test_wake_stop_and_close() -> ! {
 // The taking connection closes as it starts to watch the tube: the claim
 // fails, and the next one tries a new connection.
 fn test_a_connection_that_breaks_while_watching() -> ! {
-  let l = listen(51401)
+  let l = listen(20401)
   spawn pretend(l, ["<close>"])
-  let s = queue_beanstalkd.on_beanstalkd("beanstalk://127.0.0.1:51401")?
+  let s = queue_beanstalkd.on_beanstalkd("beanstalk://127.0.0.1:20401")?
   let claim = s.claim
   let got = match claim("default", 1) {
     ok(_) -> "claimed"
@@ -309,9 +309,9 @@ fn test_a_connection_that_breaks_while_watching() -> ! {
 // The taking connection closes while reserving: the claim fails, and the
 // connection is let go.
 fn test_a_connection_that_breaks_while_reserving() -> ! {
-  let l = listen(51402)
+  let l = listen(20402)
   spawn pretend(l, ["WATCHING 2\r\n", "OK 18\r\n---\n- default\n- q\n\r\n", "WATCHING 1\r\n", "<close>"])
-  let s = queue_beanstalkd.on_beanstalkd("beanstalk://127.0.0.1:51402")?
+  let s = queue_beanstalkd.on_beanstalkd("beanstalk://127.0.0.1:20402")?
   let claim = s.claim
   let got = match claim("q", 1) {
     ok(_) -> "claimed"
@@ -324,7 +324,7 @@ fn test_a_connection_that_breaks_while_reserving() -> ! {
 // Deleting a finished job fails for a reason other than its being gone:
 // the finish says so.
 fn test_a_delete_the_server_refuses() -> ! {
-  let l = listen(51403)
+  let l = listen(20403)
   let body = json.encode(queue_beanstalkd.Body(7, "k", "p", "q", 0, 0, 3, 5_000, none, "", "", ""))
   let stats = "---\nreserves: 1\n"
   spawn pretend(l, [
@@ -335,7 +335,7 @@ fn test_a_delete_the_server_refuses() -> ! {
     "OK {stats.len()}\r\n{stats}\r\n",
     "INTERNAL_ERROR\r\n",
   ])
-  let s = queue_beanstalkd.on_beanstalkd("beanstalk://127.0.0.1:51403")?
+  let s = queue_beanstalkd.on_beanstalkd("beanstalk://127.0.0.1:20403")?
   let claim = s.claim
   let finish = s.finish
   let j = claim("q", 1)?[0]
@@ -352,10 +352,10 @@ fn test_a_delete_the_server_refuses() -> ! {
 // The store's pool connection finds a job to clear, but the server refuses
 // to delete it: clear says so.
 fn test_a_clear_the_server_refuses() -> ! {
-  let l = listen(51404)
+  let l = listen(20404)
   // A peek, the pool checking what its connection watches, then the delete.
   spawn pretend_pool(l, ["USING q\r\nFOUND 5 1\r\nx\r\n", "OK 14\r\n---\n- default\n\r\n", "INTERNAL_ERROR\r\n"])
-  let s = queue_beanstalkd.on_beanstalkd("beanstalk://127.0.0.1:51404")?
+  let s = queue_beanstalkd.on_beanstalkd("beanstalk://127.0.0.1:20404")?
   let got = match queue.clear(s, "q", "ready") {
     ok(n) -> "cleared {n}"
     err(e) -> kind(e)
