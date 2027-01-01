@@ -3,7 +3,7 @@
   "license": "Apache-2.0",
   "dependencies": {
     "beanstalkd": "github.com/binx-packages/beanstalkd@0.1.0",
-    "queue": "github.com/binx-packages/queue@wip"
+    "queue": "github.com/binx-packages/queue@0.3.6"
   },
   "permissions": {
     "beanstalkd": [
