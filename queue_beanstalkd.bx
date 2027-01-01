@@ -46,10 +46,11 @@ fn on_beanstalkd_with(url: String, prefix: String) -> queue.Store! {
   // The pool connects at once: a server that's down fails here.
   let pool = beanstalkd.pool(url, 4)?
   let holder: Channel[Ask] = channel()
-  spawn hold(holder, url)
+  let lost: Channel[queue.Job] = channel()
+  spawn hold(holder, url, lost)
   let hub: Channel[Tell] = channel()
   spawn wake_hub(hub)
-  beanstalkd_store(pool, holder, hub, prefix)
+  beanstalkd_store(pool, holder, hub, lost, prefix)
 }
 
 // What a job's body carries: the queue's fields as JSON.
@@ -89,7 +90,7 @@ private fn time_to_run(j: queue.Job) -> Int {
   j.timeout_ms + 1_000
 }
 
-private fn beanstalkd_store(pool: beanstalkd.Conn, holder: Channel[Ask], hub: Channel[Tell], prefix: String) -> queue.Store {
+private fn beanstalkd_store(pool: beanstalkd.Conn, holder: Channel[Ask], hub: Channel[Tell], lost: Channel[queue.Job], prefix: String) -> queue.Store {
   queue.Store(
     "beanstalkd",
     // push
@@ -208,7 +209,21 @@ private fn beanstalkd_store(pool: beanstalkd.Conn, holder: Channel[Ask], hub: Ch
       hub.send(Quit)
       pool.close()
     },
+    // lost
+    fn() -> List[queue.Job]! { lost_since(lost) },
   )
+}
+
+// The jobs given to the dead ones by a claim since the last time this was
+// asked: a worker sees to what follows them (their sequence, their batch).
+private fn lost_since(lost: Channel[queue.Job]) -> List[queue.Job] {
+  var out: List[queue.Job] = []
+  while true {
+    match lost.receive_within(0).value() {
+      some(j) -> out.push(j)
+      none -> return out
+    }
+  }
 }
 
 // A job's id: random, positive, and safe as a JSON number everywhere.
@@ -293,7 +308,7 @@ type Held {
   bid: Int
 }
 
-private fn hold(box: Channel[Ask], url: String) {
+private fn hold(box: Channel[Ask], url: String, lost: Channel[queue.Job]) {
   var conns: Map[String, beanstalkd.Conn] = {}
   var held: Map[Int, Held] = {}
   var stopped = false
@@ -309,7 +324,7 @@ private fn hold(box: Channel[Ask], url: String) {
           err(e) -> reply.send(e)
           ok(c) -> {
             conns[tube] = c
-            match reserve(c, tube, n) {
+            match reserve(c, tube, n, lost) {
               ok(got) -> {
                 for g in got {
                   held[g.job.id] = Held(c, g.bid)
@@ -398,7 +413,7 @@ type Got {
   tries that way goes to the dead tube; a body that isn't a job is buried,
   out of the way.
 */
-private fn reserve(c: beanstalkd.Conn, tube: String, n: Int) -> List[Got]! {
+private fn reserve(c: beanstalkd.Conn, tube: String, n: Int, lost: Channel[queue.Job]) -> List[Got]! {
   var out: List[Got] = []
   while out.len() < n {
     /*
@@ -427,6 +442,7 @@ private fn reserve(c: beanstalkd.Conn, tube: String, n: Int) -> List[Got]! {
               dead.last_error = "its worker stopped while running it"
               let _ = c.put_with("{tube}.dead", json.encode(dead), beanstalkd.settings())?
               c.delete(r.id)?
+              lost.send(job_of(dead, dead.base))
             } else {
               out.push(Got(job_of(b, attempt), r.id))
             }

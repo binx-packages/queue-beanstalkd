@@ -72,7 +72,7 @@ Beanstalkd keeps jobs, not a table of jobs: it can't look one up by the queue's 
 | Done | The message is deleted |
 | Tried again later | Put again with the new count, errors and delay; then the old one is deleted |
 | Failed for good | Put in `<queue>.dead` with its last error; the old one is deleted |
-| A worker that stopped | Beanstalkd gives the job again once its time to run is over; past its tries, it goes to the dead tube |
+| A worker that stopped | Beanstalkd gives the job again once its time to run is over; past its tries, it goes to the dead tube, and what waits for it (a sequence, a batch) goes on |
 | A body that isn't a job | Buried, out of the way |
 
 Finished jobs aren't kept (`prune` has nothing to do), and stuck jobs need no rescuing: Beanstalkd's time to run does it.
